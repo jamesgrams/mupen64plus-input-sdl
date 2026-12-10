@@ -85,6 +85,8 @@ SController controller[4];   // 4 controllers
 static void (*l_DebugCallback)(void *, int, const char *) = NULL;
 static void *l_DebugCallContext = NULL;
 static int l_PluginInit = 0;
+static int l_joyWasInit = 0;
+static int l_hapticWasInit = 0;
 
 static unsigned short button_bits[] = {
     0x0001,  // R_DPAD
@@ -139,9 +141,8 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle CoreLibHandle, void *Con
                                    void (*DebugCallback)(void *, int, const char *))
 {
     ptr_CoreGetAPIVersions CoreAPIVersionFunc;
-    
+
     int i, ConfigAPIVersion, DebugAPIVersion, VidextAPIVersion;
-    int joyWasInit;
 
     if (l_PluginInit)
         return M64ERR_ALREADY_INIT;
@@ -157,7 +158,7 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle CoreLibHandle, void *Con
         DebugMessage(M64MSG_ERROR, "Core emulator broken; no CoreAPIVersionFunc() function found.");
         return M64ERR_INCOMPATIBLE;
     }
-    
+
     (*CoreAPIVersionFunc)(&ConfigAPIVersion, &DebugAPIVersion, &VidextAPIVersion, NULL);
     if ((ConfigAPIVersion & 0xffff0000) != (CONFIG_API_VERSION & 0xffff0000) || ConfigAPIVersion < CONFIG_API_VERSION)
     {
@@ -208,8 +209,8 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle CoreLibHandle, void *Con
         controller[i].control = temp_core_controlinfo + i;
 
     /* initialize the joystick subsystem if necessary */
-    joyWasInit = SDL_WasInit(SDL_INIT_JOYSTICK);
-    if (!joyWasInit)
+    l_joyWasInit = SDL_WasInit(SDL_INIT_JOYSTICK);
+    if (!l_joyWasInit)
         if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) == -1)
         {
             DebugMessage(M64MSG_ERROR, "Couldn't init SDL joystick subsystem: %s", SDL_GetError() );
@@ -218,10 +219,6 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle CoreLibHandle, void *Con
 
     /* read plugin config from core config database, auto-config if necessary and update core database */
     load_configuration(1);
-
-    /* quit the joystick subsystem if necessary */
-    if (!joyWasInit)
-        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
 
     l_PluginInit = 1;
     return M64ERR_SUCCESS;
@@ -235,6 +232,10 @@ EXPORT m64p_error CALL PluginShutdown(void)
     /* reset some local variables */
     l_DebugCallback = NULL;
     l_DebugCallContext = NULL;
+
+    /* quit the joystick subsystem if necessary */
+    if (!l_joyWasInit)
+        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
 
     l_PluginInit = 0;
     return M64ERR_SUCCESS;
@@ -251,7 +252,7 @@ EXPORT m64p_error CALL PluginGetVersion(m64p_plugin_type *PluginType, int *Plugi
 
     if (APIVersion != NULL)
         *APIVersion = INPUT_PLUGIN_API_VERSION;
-    
+
     if (PluginNamePtr != NULL)
         *PluginNamePtr = PLUGIN_NAME;
 
@@ -259,7 +260,7 @@ EXPORT m64p_error CALL PluginGetVersion(m64p_plugin_type *PluginType, int *Plugi
     {
         *Capabilities = 0;
     }
-                    
+
     return M64ERR_SUCCESS;
 }
 
@@ -274,7 +275,7 @@ doSdlKeys(const unsigned char* keystate)
     if (keystate[SDL_SCANCODE_RCTRL])
         axis_max_val -= 40;
     if (keystate[SDL_SCANCODE_RSHIFT])
-        axis_max_val -= 20;
+        axis_max_val -= 25;
 
     for( c = 0; c < 4; c++ )
     {
@@ -305,6 +306,12 @@ doSdlKeys(const unsigned char* keystate)
                 controller[c].buttons.X_AXIS = axis_val;
             else
                 controller[c].buttons.Y_AXIS = -axis_val;
+        }
+        // sqrt-2 fix for too-fast diagonal movement
+        if (abs(controller[c].buttons.X_AXIS) == axis_max_val && abs(controller[c].buttons.Y_AXIS) == axis_max_val)
+        {
+            controller[c].buttons.X_AXIS = (int) (controller[c].buttons.X_AXIS / 1.41421356f);
+            controller[c].buttons.Y_AXIS = (int) (controller[c].buttons.Y_AXIS / 1.41421356f);
         }
         if (controller[c].mouse)
         {
@@ -414,11 +421,19 @@ EXPORT void CALL ControllerCommand(int Control, unsigned char *Command)
                     DebugMessage(M64MSG_VERBOSE, "Triggering rumble pack.");
 #if SDL_VERSION_ATLEAST(2,0,0)
                 if(dwAddress == PAK_IO_RUMBLE && controller[Control].event_joystick) {
+#if SDL_VERSION_ATLEAST(2,0,18)
+                    if (*Data) {
+                        SDL_JoystickRumble(controller[Control].joystick, 0xFFFF, 0xFFFF, SDL_HAPTIC_INFINITY);
+                    } else {
+                        SDL_JoystickRumble(controller[Control].joystick, 0, 0, 0);
+                    }
+#else
                     if (*Data) {
                         SDL_HapticRumblePlay(controller[Control].event_joystick, 1, SDL_HAPTIC_INFINITY);
                     } else {
                         SDL_HapticRumbleStop(controller[Control].event_joystick);
                     }
+#endif /* SDL_VERSION_ATLEAST(2,0,18) */
                 }
 #elif __linux__
                 struct input_event play;
@@ -478,15 +493,22 @@ EXPORT void CALL GetKeys( int Control, BUTTONS *Keys )
 {
     static int mousex_residual = 0;
     static int mousey_residual = 0;
-    int b, axis_val;
+    int b, axis_val, axis_max_val;
     SDL_Event event;
     unsigned char mstate;
-    
+
     SDL_PumpEvents();
 
     // Handle keyboard input first
     doSdlKeys(SDL_GetKeyboardState(NULL));
     doSdlKeys(myKeyState);
+    
+    // attenuate maximum analog stick movement if right shift/control is pressed
+    axis_max_val = 80;
+    if (myKeyState[SDL_SCANCODE_RCTRL])
+        axis_max_val -= 40;
+    if (myKeyState[SDL_SCANCODE_RSHIFT])
+        axis_max_val -= 25;
 
     for ( b = 0; b < 4; ++b )
     {
@@ -500,7 +522,7 @@ EXPORT void CALL GetKeys( int Control, BUTTONS *Keys )
                 controller[b].joystick = SDL_JoystickOpen(controller[b].device);
         }
     }
-    
+
     // read joystick state
     SDL_JoystickUpdate();
 
@@ -552,31 +574,31 @@ EXPORT void CALL GetKeys( int Control, BUTTONS *Keys )
                 int joy_val = SDL_JoystickGetAxis(controller[Control].joystick, controller[Control].axis[b].axis_a);
                 int axis_dir = controller[Control].axis[b].axis_dir_a;
                 if (joy_val * axis_dir > deadzone)
-                    axis_val = -((abs(joy_val) - deadzone) * 80 / range);
+                    axis_val = -((abs(joy_val) - deadzone) * axis_max_val / range);
             }
             if( controller[Control].axis[b].axis_b >= 0 ) /* down and right for N64 */
             {
                 int joy_val = SDL_JoystickGetAxis(controller[Control].joystick, controller[Control].axis[b].axis_b);
                 int axis_dir = controller[Control].axis[b].axis_dir_b;
                 if (joy_val * axis_dir > deadzone)
-                    axis_val = ((abs(joy_val) - deadzone) * 80 / range);
+                    axis_val = ((abs(joy_val) - deadzone) * axis_max_val / range);
             }
             if( controller[Control].axis[b].hat >= 0 )
             {
                 if( controller[Control].axis[b].hat_pos_a >= 0 )
                     if( SDL_JoystickGetHat( controller[Control].joystick, controller[Control].axis[b].hat ) & controller[Control].axis[b].hat_pos_a )
-                        axis_val = -80;
+                        axis_val = -axis_max_val;
                 if( controller[Control].axis[b].hat_pos_b >= 0 )
                     if( SDL_JoystickGetHat( controller[Control].joystick, controller[Control].axis[b].hat ) & controller[Control].axis[b].hat_pos_b )
-                        axis_val = 80;
+                        axis_val = axis_max_val;
             }
 
             if( controller[Control].axis[b].button_a >= 0 )
                 if( SDL_JoystickGetButton( controller[Control].joystick, controller[Control].axis[b].button_a ) )
-                    axis_val = -80;
+                    axis_val = -axis_max_val;
             if( controller[Control].axis[b].button_b >= 0 )
                 if( SDL_JoystickGetButton( controller[Control].joystick, controller[Control].axis[b].button_b ) )
-                    axis_val = 80;
+                    axis_val = axis_max_val;
 
             if( b == 0 )
                 iX = axis_val;
@@ -584,6 +606,10 @@ EXPORT void CALL GetKeys( int Control, BUTTONS *Keys )
                 iY = -axis_val;
         }
         /* store the result */
+        if (iX < -80) iX = -80;
+        if (iX >  80) iX =  80;
+        if (iY < -80) iY = -80;
+        if (iY >  80) iY =  80;
         controller[Control].buttons.X_AXIS = iX;
         controller[Control].buttons.Y_AXIS = iY;
     }
@@ -641,6 +667,10 @@ EXPORT void CALL GetKeys( int Control, BUTTONS *Keys )
             /* store the result */
             int iX = mousex_residual;
             int iY = -mousey_residual;
+            if (iX < -80) iX = -80;
+            if (iX >  80) iX =  80;
+            if (iY < -80) iY = -80;
+            if (iY >  80) iY =  80;
             controller[Control].buttons.X_AXIS = iX;
             controller[Control].buttons.Y_AXIS = iY;
 
@@ -665,6 +695,7 @@ EXPORT void CALL GetKeys( int Control, BUTTONS *Keys )
 
     /* handle mempack / rumblepak switching (only if rumble is active on joystick) */
 #if SDL_VERSION_ATLEAST(2,0,0)
+#if !SDL_VERSION_ATLEAST(2,0,18)
     if (controller[Control].event_joystick) {
         static unsigned int SwitchPackTime[4] = {0, 0, 0, 0}, SwitchPackType[4] = {0, 0, 0, 0};
         if (controller[Control].buttons.Value & button_bits[14]) {
@@ -687,6 +718,7 @@ EXPORT void CALL GetKeys( int Control, BUTTONS *Keys )
             SwitchPackTime[Control] = 0;
         }
     }
+#endif /* SDL_VERSION_ATLEAST(2,0,18) */
 #elif __linux__
     if (controller[Control].event_joystick != 0)
     {
@@ -751,13 +783,23 @@ static void DeinitJoystick(int cntrl)
 static void InitiateRumble(int cntrl)
 {
 #if SDL_VERSION_ATLEAST(2,0,0)
-    if (!SDL_WasInit(SDL_INIT_HAPTIC)) {
+    l_hapticWasInit = SDL_WasInit(SDL_INIT_HAPTIC);
+    if (!l_hapticWasInit) {
         if (SDL_InitSubSystem(SDL_INIT_HAPTIC) == -1) {
             DebugMessage(M64MSG_ERROR, "Couldn't init SDL haptic subsystem: %s", SDL_GetError() );
             return;
         }
     }
 
+#if SDL_VERSION_ATLEAST(2,0,18)
+    if (SDL_JoystickHasRumble(controller[cntrl].joystick) == SDL_FALSE) {
+        DebugMessage(M64MSG_WARNING, "Joystick #%i doesn't support rumble effect", cntrl + 1);
+        controller[cntrl].event_joystick = 0;
+        return;
+    }
+
+    controller[cntrl].event_joystick = 1;
+#else
     controller[cntrl].event_joystick = SDL_HapticOpenFromJoystick(controller[cntrl].joystick);
     if (!controller[cntrl].event_joystick) {
         DebugMessage(M64MSG_WARNING, "Couldn't open rumble support for joystick #%i", cntrl + 1);
@@ -777,6 +819,7 @@ static void InitiateRumble(int cntrl)
         DebugMessage(M64MSG_WARNING, "Rumble initialization failed for Joystick #%i", cntrl + 1);
         return;
     }
+#endif /* SDL_VERSION_ATLEAST(2,0,18) */
 
     DebugMessage(M64MSG_INFO, "Rumble activated on N64 joystick #%i", cntrl + 1);
 #elif __linux__
@@ -886,10 +929,17 @@ static void InitiateRumble(int cntrl)
 static void DeinitRumble(int cntrl)
 {
 #if SDL_VERSION_ATLEAST(2,0,0)
+	/* quit the haptic subsystem if necessary */
+    if (!l_hapticWasInit)
+        SDL_QuitSubSystem(SDL_INIT_HAPTIC);
+
+#if !SDL_VERSION_ATLEAST(2,0,18)
     if (controller[cntrl].event_joystick) {
         SDL_HapticClose(controller[cntrl].event_joystick);
         controller[cntrl].event_joystick = NULL;
     }
+#endif /* !SDL_VERSION_ATLEAST(2,0,18) */
+
 #endif
 }
 
@@ -916,14 +966,6 @@ EXPORT void CALL InitiateControllers(CONTROL_INFO ControlInfo)
     // this small struct tells the core whether each controller is plugged in, and what type of pak is connected
     for (i = 0; i < 4; i++)
         controller[i].control = ControlInfo.Controls + i;
-
-    /* initialize the joystick subsystem if necessary (and leave it initialized) */
-    if (! SDL_WasInit(SDL_INIT_JOYSTICK))
-        if (SDL_InitSubSystem(SDL_INIT_JOYSTICK) == -1)
-        {
-            DebugMessage(M64MSG_ERROR, "Couldn't init SDL joystick subsystem: %s", SDL_GetError() );
-            return;
-        }
 
     // read configuration
     load_configuration(0);
@@ -979,9 +1021,6 @@ EXPORT void CALL RomClosed(void)
         DeinitJoystick(i);
     }
 
-    // quit SDL joystick subsystem
-    SDL_QuitSubSystem( SDL_INIT_JOYSTICK );
-
     // release/ungrab mouse
 #if SDL_VERSION_ATLEAST(2,0,0)
     SDL_SetRelativeMouseMode(SDL_FALSE);
@@ -1003,14 +1042,6 @@ EXPORT void CALL RomClosed(void)
 EXPORT int CALL RomOpen(void)
 {
     int i;
-
-    // init SDL joystick subsystem
-    if( !SDL_WasInit( SDL_INIT_JOYSTICK ) )
-        if( SDL_InitSubSystem( SDL_INIT_JOYSTICK ) == -1 )
-        {
-            DebugMessage(M64MSG_ERROR, "Couldn't init SDL joystick subsystem: %s", SDL_GetError() );
-            return 0;
-        }
 
     // open joysticks
     for (i = 0; i < 4; i++) {
